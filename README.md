@@ -3,6 +3,8 @@
 
 [ІНСТРУКЦІЯ З НАЛАШТУВАННЯ СПОВІЩЕНЬ ЗМІНИ ГРАФІКУ](https://github.com/chaichuk/svitlo_live/blob/main/blueprint_manual.uk.md)
 
+[![Find Your Queue](https://img.shields.io/badge/⚡_Find_Your_Queue_(Kyiv_%2F_Dnipro)-f59e0b?style=for-the-badge)](https://svitlo-queue-finder.svitlo-proxy.workers.dev)
+
 # ❗❗❗
 
 ### The number of users and requests to API which is hosting schedules is constantly growing. I maintain this project personally in my free time. However, the free server is reaching its limits, so I need to upgrade to a paid version. While the costs are manageable and I can cover them myself, I’ve opened a donation jar. If you would like to support the project and ensure its stability, you can do so by clicking the jar image ⬇ 
@@ -15,6 +17,9 @@ An integration for **Home Assistant** that displays the current electricity supp
 
 **Version 2.8.6** allows changing settings via UI (with optional preserving old IDs), supports almost all regions via a new unified reliable API, and automatically cleans up old entities.
 
+---
+## Install
+[![Add to HACS via My Home Assistant][hacs-install-image]][hasc-install-url]
 ---
 
 ## ⚙️ Main Features
@@ -33,11 +38,14 @@ An integration for **Home Assistant** that displays the current electricity supp
 
 ## 🌍 Supported Regions (Enhanced API)
 
-The integration now uses own API (thanks to [yaroslav2901](https://github.com/yaroslav2901) for the multiple regions parser) for the following regions, ensuring high reliability:
+The integration uses an enhanced API for the following regions, ensuring high reliability:
 
+**Own API (DTEK / YASNO):**
 * **Kyiv City** & **Kyiv Region**
 * **Dnipro City** (Dnem & CEK) & **Dnipropetrovsk Region**
 * **Odesa Region**
+
+**Regions powered by [yaroslav2901](https://github.com/yaroslav2901)'s parsers:**
 * **Lviv Region**
 * **Kharkiv Region**
 * **Poltava Region**
@@ -52,6 +60,9 @@ The integration now uses own API (thanks to [yaroslav2901](https://github.com/ya
 * **Khmelnytskyi Region**
 * **Zakarpattia Region**
 * **Zaporizhzhia Region**
+
+**Region powered by [vn-progr](https://github.com/vn-progr)'s parser ([gpv-voe-vinnytsia](https://github.com/vn-progr/gpv-voe-vinnytsia)):**
+* **Vinnytsia Region**
 
 *(Other regions are supported via svitlo.live API).*
 
@@ -120,7 +131,7 @@ You don't need to reinstall the integration to change your queue!
 | ⏰ **Sensor** | `Next grid connection` | Next power-on time (if currently off) |
 | ⚠️ **Sensor** | `Next outage` | Next power-off time (if currently on) |
 | 🔄 **Sensor** | `Schedule updated` | Last successful API refresh |
-| 📅 **Calendar** | `calendar.svitlo_<region>_<queue>` |  “💡 Electricity available” events (Kyiv local time) |
+| 📅 **Calendar** | `Outages Schedule` | Planned power outage events (“❌ Відключення”, Kyiv local time; `entity_id` depends on device/area name) |
 | ⏳ **Sensor** | `Minutes to grid connection` | Countdown minutes until power restoration. |
 | ⏱ **Sensor** | `Minutes to outage` | Countdown minutes until power cut. |
 
@@ -129,6 +140,7 @@ You don't need to reinstall the integration to change your queue!
 ## 🤝 Credits
 
 * **[yaroslav2901](https://github.com/yaroslav2901)** — for developing the comprehensive parsers.
+* **[vn-progr](https://github.com/vn-progr)** — for developing the Vinnytsia Region parser ([gpv-voe-vinnytsia](https://github.com/vn-progr/gpv-voe-vinnytsia)).
 * **[vladmokryi](https://github.com/vladmokryi)** — for the initiative and contribution regarding the Poltava region update.
 
 ## 💡 Author
@@ -142,3 +154,7 @@ You don't need to reinstall the integration to change your queue!
 
 MIT License © 2025  
 Open-source, with no API keys or personal data exposed.
+
+<!-- References -->
+[hasc-install-url]: https://my.home-assistant.io/redirect/hacs_repository/?owner=chaichuk&repository=svitlo_live&category=integration
+[hacs-install-image]: https://my.home-assistant.io/badges/hacs_repository.svg

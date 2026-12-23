@@ -1,4 +1,16 @@
-console.info('%c SVITLO-LIVE-CARD %c v2.9.9 ', 'color: white; background: #0288d1; font-weight: 700;', 'color: #0288d1; background: white; font-weight: 700;');
+console.info('%c SVITLO-LIVE-CARD %c v2.9.16 ', 'color: white; background: #0288d1; font-weight: 700;', 'color: #0288d1; background: white; font-weight: 700;');
+
+function isSvitloCalendarEntity(hass, entityId) {
+  if (typeof entityId !== 'string' || !entityId.startsWith('calendar.')) {
+    return false;
+  }
+  return (
+    hass?.entities?.[entityId]?.platform === 'svitlo_live' ||
+    Boolean(hass?.states?.[entityId]?.attributes?.today_48half) ||
+    entityId.startsWith('calendar.svitlo_')
+  );
+}
+
 // Svitlo Live Card Editor
 class SvitloLiveCardEditor extends HTMLElement {
   setConfig(config) {
@@ -16,9 +28,9 @@ class SvitloLiveCardEditor extends HTMLElement {
   _render() {
     if (!this._hass || !this._config) return;
 
-    const entities = Object.keys(this._hass.states).filter((eid) => {
-      return eid.startsWith("calendar.svitlo_");
-    });
+    const entities = Object.keys(this._hass.states || {}).filter((eid) =>
+      isSvitloCalendarEntity(this._hass, eid)
+    );
 
     const renderSwitch = (id, label, style = "") => {
       return `
@@ -174,21 +186,34 @@ class SvitloLiveCardEditor extends HTMLElement {
 
     const selector = this.querySelector("#entity-selector");
     if (selector) {
-      const currentCount = parseInt(selector.dataset.count || "0");
-      if (currentCount !== entities.length || selector.options.length <= 1) {
-        const currentVal = this._config.entity || "";
+      const sortedEntities = [...entities].sort();
+      const currentVal = this._config.entity || "";
+      const extraVal = currentVal && !sortedEntities.includes(currentVal) ? currentVal : "";
+      const renderKey = `${sortedEntities.join(",")}|${extraVal}`;
+      if (selector.dataset.entities !== renderKey || !selector.options || selector.options.length <= 1) {
+        const escapeHtml = (str) =>
+          String(str)
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;");
+        const extraOption = extraVal
+          ? `<option value="${escapeHtml(extraVal)}">${escapeHtml(this._hass.states?.[extraVal]?.attributes?.friendly_name || extraVal)}</option>`
+          : "";
         const optionsHtml = `
-          <option value="" ${!currentVal ? "selected" : ""}>--- Оберіть зі списку (${entities.length} знайдено) ---</option>
-          ${entities.sort().map(eid => {
-          const state = this._hass.states[eid];
+          <option value="" ${!currentVal ? "selected" : ""}>--- Оберіть зі списку (${sortedEntities.length} знайдено) ---</option>
+          ${extraOption}
+          ${sortedEntities.map(eid => {
+          const state = this._hass.states?.[eid];
           const friendlyName = state?.attributes?.friendly_name || eid;
-          return `<option value="${eid}">${friendlyName}</option>`;
+          return `<option value="${escapeHtml(eid)}">${escapeHtml(friendlyName)}</option>`;
         }).join('')}
         `;
         selector.innerHTML = optionsHtml;
-        selector.dataset.count = entities.length;
+        selector.dataset.count = String(sortedEntities.length);
+        selector.dataset.entities = renderKey;
       }
-      if (this._config.entity) selector.value = this._config.entity;
+      selector.value = currentVal;
     }
 
     this._updateProperties();
@@ -568,7 +593,9 @@ class SvitloLiveCardEditor extends HTMLElement {
     this.dispatchEvent(new CustomEvent("config-changed", { detail: { config: newConfig }, bubbles: true, composed: true }));
   }
 }
-customElements.define('svitlo-live-card-editor', SvitloLiveCardEditor);
+if (!customElements.get('svitlo-live-card-editor')) {
+  customElements.define('svitlo-live-card-editor', SvitloLiveCardEditor);
+}
 
 
 class SvitloLiveCard extends HTMLElement {
@@ -579,8 +606,14 @@ class SvitloLiveCard extends HTMLElement {
 
   _isStateOff(s) {
     if (!s) return false;
-    const val = String(s).toLowerCase();
-    return ['off', 'grid off', 'grid-off', 'unavailable', 'недоступний', 'недоступно', '0', 'false'].includes(val);
+    const val = String(s).toLowerCase().trim();
+    // Exact matches for common states
+    const exactOff = ['off', 'grid off', 'grid-off', 'off-grid', 'off grid', 'unavailable', 'недоступний', 'недоступно', '0', 'false'];
+    if (exactOff.includes(val)) return true;
+    // Word-based matching: handles "Off-grid", "off grid", "Grid: off", "світло: вимкнено" etc.
+    const normalized = val.replace(/[_\-]+/g, ' ');
+    const words = normalized.split(/\s+/);
+    return words.includes('off') || words.includes('вимкнено') || words.includes('немає');
   }
 
   _isStateUnknown(s) {
@@ -784,8 +817,13 @@ class SvitloLiveCard extends HTMLElement {
     }
 
     this._hass = hass;
-    if (this.config && this.config.show_actual_history) {
+    if (this.config && this.config.show_actual_history && this.config.status_entity) {
       this._fetchHistoryFromEntity(hass);
+    } else {
+      this._actualOutages = null;
+      this._unknownIntervals = null;
+      this._lastHistoryFetch = null;
+      this._lastHistoryEntity = null;
     }
     this._renderWithCurrentDay(hass);
   }
@@ -793,16 +831,27 @@ class SvitloLiveCard extends HTMLElement {
   async _fetchHistoryFromEntity(hass) {
     if (!this.config || !this.config.show_actual_history) return;
 
-    let entityId = this.config.status_entity || this.config.voltage_entity || this.config.phase1_entity || this.config.voltage_entity_l1;
+    let entityId = this.config.status_entity;
     if (!entityId) {
       this._actualOutages = null;
       this._unknownIntervals = null;
+      this._lastHistoryFetch = null;
+      this._lastHistoryEntity = null;
       return;
+    }
+
+    const currentInvert = Boolean(this.config.invert_status_entity);
+    if (this._lastHistoryEntity !== entityId || this._lastHistoryInvert !== currentInvert) {
+      this._lastHistoryFetch = null;
+      this._actualOutages = null;
+      this._unknownIntervals = null;
     }
 
     const now = Date.now();
     if (this._lastHistoryFetch && (now - this._lastHistoryFetch < 60000)) return;
     this._lastHistoryFetch = now;
+    this._lastHistoryEntity = entityId;
+    this._lastHistoryInvert = currentInvert;
 
     const startRange = new Date(now - 24 * 60 * 60 * 1000);
     const endRange = new Date(now);
@@ -853,7 +902,7 @@ class SvitloLiveCard extends HTMLElement {
       });
 
       if (currentStart !== null) {
-        intervals.push({ state: currentState, start: currentStart, end: Date.now() });
+        intervals.push({ state: currentState, start: currentStart, end: Date.now(), ongoing: true });
       }
 
       // Фільтрація коротких переключень (<15 хв)
@@ -895,6 +944,7 @@ class SvitloLiveCard extends HTMLElement {
 
         if (last.state === current.state) {
           last.end = current.end;
+          if (current.ongoing) last.ongoing = true;
         } else {
           mergedIntervals.push(current);
         }
@@ -904,7 +954,8 @@ class SvitloLiveCard extends HTMLElement {
         .filter(i => i.state === 'off')
         .map(i => ({
           start: { dateTime: new Date(i.start).toISOString() },
-          end: { dateTime: new Date(i.end).toISOString() }
+          end: { dateTime: new Date(i.end).toISOString() },
+          ongoing: Boolean(i.ongoing)
         }));
 
       const unkList = mergedIntervals
@@ -953,6 +1004,7 @@ class SvitloLiveCard extends HTMLElement {
     const showStats = config.show_stats !== false;
     const showActualHistory = config.show_actual_history === true;
     const customStatusEntity = config.status_entity ? hass.states[config.status_entity] : null;
+    const useCustomStatus = Boolean(config.use_status_entity && customStatusEntity);
 
     const kTime = this._getKyivTime();
     const currentIdx = kTime.h * 2 + (kTime.m >= 30 ? 1 : 0);
@@ -977,8 +1029,8 @@ class SvitloLiveCard extends HTMLElement {
     const tomorrowSch = tomorrowData;
     const hasTomorrow = tomorrowSch.length === 48;
     const isDynamic = config.dynamic_timeline && hasTomorrow;
-    // У компактному вигляді перемикач днів прихований, тому завжди показуємо сьогодні
-    if ((!hasTomorrow || isCompact) && this._selectedDay === 'tomorrow') {
+    // У компактному/динамічному вигляді перемикач днів прихований, тому завжди показуємо сьогодні
+    if ((!hasTomorrow || isDynamic || isCompact) && this._selectedDay === 'tomorrow') {
       this._selectedDay = 'today';
     }
     const isToday = this._selectedDay === 'today';
@@ -1062,7 +1114,7 @@ class SvitloLiveCard extends HTMLElement {
       else statsEl.style.display = 'none';
     }
 
-    if (customStatusEntity && config.use_status_entity) {
+    if (useCustomStatus) {
       const cs = customStatusEntity.state;
       if (this._isStateOff(cs)) {
         isOffCurrent = true;
@@ -1126,6 +1178,8 @@ class SvitloLiveCard extends HTMLElement {
     if (statusEl) {
       const COLOR_ON = config.color_on || '#1b5e20';
       const COLOR_OFF = config.color_off || '#7f0000';
+      const COLOR_WARN = config.color_warning || '#f9a825';
+      const COLOR_WARN_TEXT = '#1a1a1a';
 
       const openMoreInfo = (eid) => {
         if (!eid) return;
@@ -1144,6 +1198,7 @@ class SvitloLiveCard extends HTMLElement {
         statusEl.style.boxShadow = '0 4px 12px rgba(0,0,0,0.25), inset 0 1px 0 rgba(255,255,255,0.15)';
         statusEl.style.padding = '4px 14px';
         statusEl.style.cursor = 'default';
+        statusEl.title = '';
         statusEl.onclick = null;
       } else if (!isToday && !isDynamic) {
         statusEl.innerHTML = '';
@@ -1153,6 +1208,7 @@ class SvitloLiveCard extends HTMLElement {
         statusEl.style.boxShadow = '0 4px 12px rgba(0,0,0,0.25), inset 0 1px 0 rgba(255,255,255,0.15)';
         statusEl.style.padding = '4px 14px';
         statusEl.style.cursor = 'default';
+        statusEl.title = '';
         statusEl.onclick = null;
       } else if (phaseData.length === 0) {
         // Стандартний режим (якщо сенсори напруги не налаштовано)
@@ -1163,6 +1219,7 @@ class SvitloLiveCard extends HTMLElement {
         statusEl.style.boxShadow = '0 4px 12px rgba(0,0,0,0.25), inset 0 1px 0 rgba(255,255,255,0.15)';
         statusEl.style.padding = '4px 14px';
         statusEl.style.cursor = 'default';
+        statusEl.title = '';
         statusEl.onclick = null;
       } else if (phaseData.length === 1) {
         // Однофазний режим з напругою замість "Є СВІТЛО"
@@ -1172,11 +1229,22 @@ class SvitloLiveCard extends HTMLElement {
         statusEl.style.padding = '4px 14px';
         statusEl.style.color = '#fff';
         statusEl.style.cursor = 'pointer';
+        statusEl.title = '';
         statusEl.onclick = () => openMoreInfo(p1.id);
 
         if (p1.isOff) {
-          statusEl.innerText = (p1.value !== null && p1.value > 0) ? `⚡ ${p1.valRound} ${p1.unit || 'В'}` : 'СВІТЛА НЕМА';
-          statusEl.style.background = COLOR_OFF;
+          const isVoltageWarning = useCustomStatus && !isOffCurrent;
+          if (isVoltageWarning) {
+            statusEl.innerText = (p1.value !== null && p1.value > 0) ? `⚡ ${p1.valRound} ${p1.unit || 'В'}` : 'НЕМАЄ НАПРУГИ';
+            statusEl.style.background = COLOR_WARN;
+            statusEl.style.color = COLOR_WARN_TEXT;
+            statusEl.title = (p1.value !== null && p1.value > 0)
+              ? `${p1.name}: ${p1.valRound} ${p1.unit || 'В'} (немає напруги, світло є за основним сенсором)`
+              : `${p1.name}: Немає напруги (світло є за основним сенсором)`;
+          } else {
+            statusEl.innerText = (p1.value !== null && p1.value > 0) ? `⚡ ${p1.valRound} ${p1.unit || 'В'}` : 'СВІТЛА НЕМА';
+            statusEl.style.background = COLOR_OFF;
+          }
         } else if (p1.valRound !== undefined && p1.valRound !== '—' && !isNaN(parseFloat(p1.valRound))) {
           statusEl.innerText = `⚡ ${p1.valRound} ${p1.unit || 'В'}`;
           statusEl.style.background = COLOR_ON;
@@ -1193,19 +1261,28 @@ class SvitloLiveCard extends HTMLElement {
         statusEl.style.boxShadow = 'none';
         statusEl.style.padding = '0';
         statusEl.style.cursor = 'default';
+        statusEl.title = '';
         statusEl.onclick = null;
         statusEl.innerHTML = `
           <div style="display: flex; gap: 4px; align-items: center; justify-content: flex-end; flex-wrap: wrap;">
             ${phaseData.map(p => {
               const isPhaseOff = p.isOff;
               const isUnknown = p.value === null && p.text === '—';
-              const bg = isUnknown ? (config.color_unknown || '#444444') : (isPhaseOff ? COLOR_OFF : COLOR_ON);
+              const isVoltageWarning = isPhaseOff && p.raw !== null && useCustomStatus && !isOffCurrent;
+              const bg = isVoltageWarning
+                ? COLOR_WARN
+                : (isUnknown ? (config.color_unknown || '#444444') : (isPhaseOff ? COLOR_OFF : COLOR_ON));
+              const textColor = isVoltageWarning ? COLOR_WARN_TEXT : '#fff';
               const valDisplay = (p.valRound !== undefined && p.valRound !== '—' && !isNaN(parseFloat(p.valRound)))
                 ? `${p.valRound}В`
                 : (isPhaseOff ? '0В' : p.text);
-              const pillTitle = isPhaseOff
-                ? (p.value !== null && p.value > 0 ? `${p.name}: ${p.valRound} ${p.unit || 'В'}` : `${p.name}: Світла нема`)
-                : `${p.name}: ${p.text}`;
+              const pillTitle = isVoltageWarning
+                ? (p.value !== null && p.value > 0
+                    ? `${p.name}: ${p.valRound} ${p.unit || 'В'} (немає напруги, світло є за основним сенсором)`
+                    : `${p.name}: Немає напруги (світло є за основним сенсором)`)
+                : (isPhaseOff
+                    ? (p.value !== null && p.value > 0 ? `${p.name}: ${p.valRound} ${p.unit || 'В'}` : `${p.name}: Світла нема`)
+                    : `${p.name}: ${p.text}`);
               return `
                 <div class="phase-pill" data-entity-id="${p.id}" title="${pillTitle}" style="
                   display: inline-flex;
@@ -1217,7 +1294,7 @@ class SvitloLiveCard extends HTMLElement {
                   font-weight: 700;
                   white-space: nowrap;
                   background: ${bg};
-                  color: #fff;
+                  color: ${textColor};
                   box-shadow: 0 2px 8px rgba(0,0,0,0.25), inset 0 1px 0 rgba(255,255,255,0.15);
                   letter-spacing: 0.2px;
                   cursor: pointer;
@@ -1281,7 +1358,7 @@ class SvitloLiveCard extends HTMLElement {
 
     let rulerChangeTime = null;
 
-    if (config.use_status_entity && !isOffCurrent && !isUnknownCurrent && this._actualOutages) {
+    if (useCustomStatus && !isOffCurrent && !isUnknownCurrent && this._actualOutages && showActualHistory) {
       const nowMs = new Date().getTime();
       let lastOutageEnd = null;
       this._actualOutages.forEach(ev => {
@@ -1299,7 +1376,7 @@ class SvitloLiveCard extends HTMLElement {
     }
 
     if (!rulerChangeTime) {
-      if (config.use_status_entity && customStatusEntity && !isUnknownCurrent) {
+      if (useCustomStatus && !isUnknownCurrent) {
         const nowMs = new Date().getTime();
         const allIntervals = [...(this._actualOutages || []), ...(this._unknownIntervals || [])];
 
@@ -1376,7 +1453,7 @@ class SvitloLiveCard extends HTMLElement {
       changeSlotIdx = currentIdx + diffSlots;
     }
 
-    const hasActualHistory = showActualHistory && config.show_actual_history && Boolean((this._actualOutages && this._actualOutages.length > 0) || (this._unknownIntervals && this._unknownIntervals.length > 0));
+    const hasActualHistory = showActualHistory && Boolean(config.status_entity) && Boolean((this._actualOutages && this._actualOutages.length > 0) || (this._unknownIntervals && this._unknownIntervals.length > 0));
 
     const effectiveSchedule = schedule.map((state, i) => {
       const absIdx = startOffsetIdx + i;
@@ -1409,6 +1486,7 @@ class SvitloLiveCard extends HTMLElement {
           }
           return (overlap > 0) ? 'off' : 'on';
         }
+        return 'on';
       }
       return state || 'unknown';
     });
@@ -1439,7 +1517,7 @@ class SvitloLiveCard extends HTMLElement {
 
     let histories = isToday ? todayHistory : tomorrowHistory;
 
-    const scheduleKey = `${isDynamic}_${startOffsetIdx}_${JSON.stringify(effectiveSchedule)}_${JSON.stringify(histories)}_${rulerChangeTime?.getTime()}_${isEmergency}_${currentSlotState}`;
+    const scheduleKey = `${isDynamic}_${startOffsetIdx}_${JSON.stringify(effectiveSchedule)}_${JSON.stringify(histories)}_${rulerChangeTime?.getTime()}_${isEmergency}_${currentSlotState}_${hasActualHistory}_${useCustomStatus}_${Boolean(config.show_history)}_${config.color_on || ''}_${config.color_off || ''}_${config.color_unknown || ''}_${JSON.stringify(this._actualOutages || null)}_${JSON.stringify(this._unknownIntervals || null)}`;
 
     if (timelineEl && this._lastRenderedKey !== scheduleKey) {
       this._lastRenderedKey = scheduleKey;
@@ -1486,6 +1564,9 @@ class SvitloLiveCard extends HTMLElement {
         }
       }
 
+      const totalSlots = effectiveSchedule.length;
+      const showPriorityRulerChange = Boolean(rulerChangeTime && changeSlotIdx >= 0 && useCustomStatus && hasActualHistory && isToday);
+
       // КРОК 1: Спочатку порахуємо скільки буде планових міток
       let plannedLabelCount = 0;
       for (let i = 1; i < effectiveSchedule.length; i++) {
@@ -1494,7 +1575,7 @@ class SvitloLiveCard extends HTMLElement {
         const isEffChange = effectiveSchedule[i] !== effectiveSchedule[i - 1];
         const currPlan = schedule[i];
         const currEff = effectiveSchedule[i];
-        const isActualChangeHere = (rulerChangeTime && changeSlotIdx === absIdx && config.use_status_entity);
+        const isActualChangeHere = (showPriorityRulerChange && changeSlotIdx === absIdx);
         const showPlanLabel = isPlanChange && !isActualChangeHere && (isEffChange || (currEff !== currPlan));
         if (showPlanLabel) {
           // Якщо ввімкнено фактичні відключення і є дані - не рахуємо планові мітки для минулого
@@ -1503,15 +1584,15 @@ class SvitloLiveCard extends HTMLElement {
         }
       }
 
-      const totalSlots = effectiveSchedule.length;
       const occupiedPositions = [];
       let labelCounter = 0;
 
       // Обчислюємо позицію пріоритетної мітки (якщо є) - ПЕРЕД вибором режиму
       // ВАЖЛИВО: тільки якщо використовуються фактичні відключення (use_status_entity + show_actual_history)
       let priorityLabelPos = null;
-      if (rulerChangeTime && config.use_status_entity && hasActualHistory) {
-        priorityLabelPos = ((rulerChangeTime.getTime() - toLocalDisplay(startOffsetIdx).date.getTime()) / (totalSlots * 1800000)) * 100;
+      if (showPriorityRulerChange) {
+        const p = ((rulerChangeTime.getTime() - toLocalDisplay(startOffsetIdx).date.getTime()) / (totalSlots * 1800000)) * 100;
+        if (p >= 0 && p <= 100) priorityLabelPos = p;
       }
 
       // Вибір режиму:
@@ -1797,17 +1878,17 @@ class SvitloLiveCard extends HTMLElement {
       if (hasActualHistory && this._actualOutages && isToday) {
         const tStartMs = toLocalDisplay(startOffsetIdx).date.getTime();
         const tTotalMs = totalSlots * 1800000;
-        const cutoffMs = rulerChangeTime ? rulerChangeTime.getTime() : new Date().getTime();
+        const cutoffMs = showPriorityRulerChange ? rulerChangeTime.getTime() : new Date().getTime();
         this._actualOutages.forEach(ev => {
           const s = new Date(ev.start.dateTime || ev.start.date);
           const e = new Date(ev.end.dateTime || ev.end.date);
           if (s.getTime() >= cutoffMs) return;
           if (s.getTime() > tStartMs) addLabel(formatTime(s), ((s.getTime() - tStartMs) / tTotalMs) * 100, 'normal', true);
-          if (e.getTime() > tStartMs && e.getTime() < cutoffMs) addLabel(formatTime(e), ((e.getTime() - tStartMs) / tTotalMs) * 100, 'normal', true);
+          if (!ev.ongoing && e.getTime() > tStartMs && e.getTime() < cutoffMs) addLabel(formatTime(e), ((e.getTime() - tStartMs) / tTotalMs) * 100, 'normal', true);
         });
       }
 
-      if (rulerChangeTime && changeSlotIdx >= 0 && config.use_status_entity && hasActualHistory) {
+      if (showPriorityRulerChange) {
         const p = ((rulerChangeTime.getTime() - toLocalDisplay(startOffsetIdx).date.getTime()) / (totalSlots * 1800000)) * 100;
         if (p >= 0 && p <= 100) addLabel(formatTime(rulerChangeTime), p, 'normal', true);
       }
@@ -1974,7 +2055,7 @@ class SvitloLiveCard extends HTMLElement {
           const currPlan = schedule[i];
           const currEff = effectiveSchedule[i];
 
-          const isActualChangeHere = (rulerChangeTime && changeSlotIdx === absIdx && config.use_status_entity);
+          const isActualChangeHere = (showPriorityRulerChange && changeSlotIdx === absIdx);
 
           const showPlanLabel = isPlanChange && !isActualChangeHere && (isEffChange || (currEff !== currPlan));
 
@@ -2079,6 +2160,20 @@ class SvitloLiveCard extends HTMLElement {
 
   setConfig(config) {
     this.config = config;
+    if (!config || !config.show_actual_history || !config.status_entity) {
+      this._actualOutages = null;
+      this._unknownIntervals = null;
+      this._lastHistoryFetch = null;
+      this._lastHistoryEntity = null;
+    } else if (
+      this._hass &&
+      (this._lastHistoryEntity !== config.status_entity ||
+        this._lastHistoryInvert !== Boolean(config.invert_status_entity) ||
+        !this._lastHistoryFetch)
+    ) {
+      this._lastHistoryFetch = null;
+      this._fetchHistoryFromEntity(this._hass);
+    }
     if (this._hass && this.content) {
       this._renderWithCurrentDay(this._hass);
     }
@@ -2088,10 +2183,47 @@ class SvitloLiveCard extends HTMLElement {
     return document.createElement("svitlo-live-card-editor");
   }
 
-  static getStubConfig(hass, entities, entityIds) {
-    const e = entityIds.find(id => hass.states[id]?.attributes?.today_48half);
+  static getStubConfig(hass, entities = [], entitiesFallback = []) {
+    const candidates = [
+      ...(Array.isArray(entities) ? entities : []),
+      ...(Array.isArray(entitiesFallback) ? entitiesFallback : []),
+      ...Object.keys(hass?.states || {}),
+    ];
+    const e =
+      candidates.find(
+        (id) =>
+          typeof id === 'string' &&
+          id.startsWith('calendar.') &&
+          (hass?.entities?.[id]?.platform === 'svitlo_live' ||
+            Boolean(hass?.states?.[id]?.attributes?.today_48half))
+      ) ||
+      candidates.find((id) => isSvitloCalendarEntity(hass, id));
     return { entity: e || '', title: '' };
   }
 }
 
-customElements.define('svitlo-live-card', SvitloLiveCard);
+if (!customElements.get('svitlo-live-card')) {
+  customElements.define('svitlo-live-card', SvitloLiveCard);
+}
+
+window.customCards = window.customCards || [];
+if (!window.customCards.some((card) => card.type === 'svitlo-live-card')) {
+  window.customCards.push({
+    type: 'svitlo-live-card',
+    name: 'Svitlo.live Card',
+    description: 'Графік та статус електропостачання Svitlo.live',
+    preview: true,
+    documentationURL: 'https://github.com/chaichuk/svitlo_live',
+    getEntitySuggestion: (hass, entityId) => {
+      if (!isSvitloCalendarEntity(hass, entityId)) {
+        return null;
+      }
+      return {
+        config: {
+          type: 'custom:svitlo-live-card',
+          entity: entityId,
+        },
+      };
+    },
+  });
+}
